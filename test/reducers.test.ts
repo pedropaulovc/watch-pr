@@ -234,6 +234,9 @@ describe("webhook reducers", () => {
     });
 
     const edited = applyWebhook(stored, "pull_request", { action: "edited", pull_request: pull({ title: "renamed" }) }, RECEIVED_AT);
+    const identified = applyWebhook({ ...stored, pullId: 5 }, "pull_request", { action: "edited", pull_request: pull({ title: "renamed" }) }, RECEIVED_AT);
+    expect(identified.snapshot.pullId).toBe(5);
+    expect(edited.snapshot).not.toHaveProperty("pullId");
     expect(edited.outcome).toBe("applied");
     expect(edited.snapshot).toMatchObject({ title: "renamed", mergeable: true, mergeableState: "clean", updatedAt: "2026-09-10T12:30:00.000Z" });
     expect(edited.snapshot.githubValidators).not.toHaveProperty(`${API}/pulls/7`);

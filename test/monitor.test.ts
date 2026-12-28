@@ -81,9 +81,10 @@ class MemoryStorage {
     return this.values.delete(key);
   }
 
-  async list<T>(options: { prefix?: string } = {}): Promise<Map<string, T>> {
+  async list<T>(options: { prefix?: string; limit?: number } = {}): Promise<Map<string, T>> {
     return new Map([...this.values.entries()]
       .filter(([key]) => !options.prefix || key.startsWith(options.prefix))
+      .slice(0, options.limit)
       .map(([key, value]) => [key, value as T]));
   }
   async transaction<T>(callback: (storage: MemoryStorage) => Promise<T>): Promise<T> {
@@ -1973,6 +1974,8 @@ describe("native monitor feed", () => {
     const active = internals.newActiveSession(sessionToken, record, "stateful");
     const polledKey = watchPolledKey(watchStorageKey(userId, repository, number));
     await storage.put(polledKey, "2099-01-01T00:00:00.000Z");
+    const extraKeys = Array.from({ length: 300 }, (_, index) => `${watchStorageKey(userId, repository, number)}:extra:${index}`);
+    await storage.put(Object.fromEntries(extraKeys.map((key) => [key, "payload"])));
     const openFetch = openPullRequestFetch();
     let watchedDuringCheck: string[] | undefined;
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
@@ -1994,6 +1997,7 @@ describe("native monitor feed", () => {
     expect(stored.events.map((entry) => entry.githubEvent)).toEqual(["snapshot"]);
     expect(await storage.get(POLL_SCHEDULE_KEY)).toMatchObject({ [pollScheduleId(userId, watch)]: { state: "active" } });
     expect(await storage.get(neighborKey)).toBe("pull request 70");
+    expect((await storage.list({ prefix: `${watchStorageKey(userId, repository, number)}:extra:` })).size).toBe(0);
   });
 
   const mergedAt = "2026-09-10T12:04:00.000Z";
@@ -2007,6 +2011,8 @@ describe("native monitor feed", () => {
       new Response(null, { status: new Headers(init?.headers).get("if-none-match") === '"etag"' ? 304 : 500 }), "kept"],
     ["a merged watch replaced by another merged pull request", terminal, () =>
       Response.json({ number, state: "closed", merged: true, merged_at: "2026-10-01T00:00:00Z" }), "dropped"],
+    ["a merged watch with an ID when the response omits it", { ...terminal, pullId: 1 }, () =>
+      Response.json({ number, state: "closed", merged: true, merged_at: mergedAt }), "kept"],
     ["a closed watch replaced by another closed pull request", { state: "closed", pullId: 1 }, () =>
       Response.json({ id: 2, number, state: "closed", merged: false, merged_at: null }), "dropped"],
     ["a closed watch that still names the same pull request", { state: "closed", pullId: 1 }, () =>
@@ -2022,7 +2028,40 @@ describe("native monitor feed", () => {
     try {
       const registration = await internals.watch(active, repository, number);
       expect(registration.snapshot === null ? "dropped" : "kept").toBe(outcome);
+      expect(registration.refreshScheduled).toBe(!before.merged || outcome === "dropped");
+      if (!registration.refreshScheduled) expect(pending).toHaveLength(0);
       await Promise.allSettled(pending.splice(0));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("learns the ID of a closed pull request stored without one, then keeps its validator", async () => {
+    const { hub, storage, pending } = hubFixture();
+    const closed = snapshot({ state: "closed", headSha: "reopened" });
+    const record = sessionRecord();
+    await storeMonitor(storage, { snapshot: closed, events: [event("event-closed", closed)] }, record);
+    const internals = hub as unknown as HubInternals;
+    const active = internals.newActiveSession(sessionToken, record, "stateful");
+    const openFetch = openPullRequestFetch();
+    const fetched: string[] = [];
+    const { fetchMock } = conditionalFetch(async (input) => {
+      fetched.push(String(input));
+      const response = await openFetch(input);
+      if (!String(input).endsWith("/pulls/7")) return response;
+      return Response.json({ ...await response.json() as object, id: 99, state: "closed" });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      await internals.watch(active, repository, number);
+      await Promise.all(pending.splice(0));
+      const stored = await readStoredWatchState(storage as unknown as DurableObjectStorage, watchStorageKey(userId, repository, number));
+      expect(stored.snapshot?.pullId).toBe(99);
+      fetched.length = 0;
+      await internals.watch(active, repository, number);
+      await Promise.all(pending.splice(0));
+      // The coverage lookup, which this stub rejects, is retried on every registration.
+      expect(fetched.filter((url) => !url.includes("/user/installations"))).toEqual([]);
     } finally {
       vi.unstubAllGlobals();
     }

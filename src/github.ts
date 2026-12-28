@@ -41,7 +41,7 @@ export function createGithubUsage(): GithubUsage {
 }
 
 /** Registration waits for this read, so a stalled GitHub must not hold the MCP call. */
-const IDENTITY_READ_TIMEOUT_MS = 3_000;
+const IDENTITY_READ_TIMEOUT_MS = 1_000;
 
 interface GithubAuth {
   token: string;
@@ -932,7 +932,8 @@ export function pullFields(pull: GithubRecord, repository: string, number: numbe
   const head = pull.head && typeof pull.head === "object" ? pull.head as GithubRecord : {};
   const base = pull.base && typeof pull.base === "object" ? pull.base as GithubRecord : {};
   return {
-    pullId: numberValue(pull, "id") ?? undefined,
+    // Omitted rather than undefined, so spreading a payload without it keeps the stored ID.
+    ...(typeof pull.id === "number" ? { pullId: pull.id } : {}),
     url: stringValue(pull, "html_url") ?? `https://github.com/${repository}/pull/${number}`,
     title: stringValue(pull, "title") ?? "",
     body: stringValue(pull, "body") ?? "",
@@ -1042,9 +1043,7 @@ function requestSlices(snapshot: PullRequestSnapshot): Map<string, SliceOf> {
   const checksOf = (kind: PullRequestCheck["kind"]): SliceOf =>
     (candidate) => candidate.checks.filter((check) => check.kind === kind);
   const slices = new Map<string, SliceOf>([
-    // A snapshot stored before `pullId` still holds everything else the response carried;
-    // comparing it would drop the validator and re-read an unchanged pull request every poll.
-    [apiUrl(paths.pull), (candidate) => ({ ...storedPullFields(candidate), pullId: undefined })],
+    [apiUrl(paths.pull), storedPullFields],
     [apiUrl(paths.issue), (candidate) => candidate.bodyReactions],
     [firstPageUrl(paths.comments), (candidate) => candidate.comments.map(listedComment)],
     [firstPageUrl(paths.reviews), (candidate) => candidate.reviews],

@@ -126,8 +126,6 @@ interface ActiveMonitorFeed {
 const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60;
 const OAUTH_TTL_SECONDS = 10 * 60;
 const MAX_EVENTS = 100;
-/** Rows per list-and-delete page; a storage delete accepts at most 128 keys. */
-const DELETE_PAGE_ROWS = 128;
 const MAX_CLOSED_MCP_SESSIONS = 64;
 const MONITOR_HEARTBEAT_MS = 15_000;
 const MONITOR_TTL_MS = 12 * 60 * 60 * 1000;
@@ -2049,7 +2047,7 @@ export class WatchPrHub {
       await storage.delete(storageKey);
       // Paged, because `list` loads values and an event window can hold large payloads.
       while (true) {
-        const page = await storage.list({ prefix: `${storageKey}:`, limit: DELETE_PAGE_ROWS });
+        const page = await storage.list({ prefix: `${storageKey}:`, limit: MAX_STORAGE_BATCH_KEYS });
         if (page.size === 0) return;
         await storage.delete([...page.keys()]);
       }
@@ -2921,7 +2919,13 @@ export class WatchPrHub {
       // as long as nothing it would announce differs, or the pull validator would describe a
       // response the stored snapshot never took and the same 200 would be paid every poll.
       if (snapshotChanges(current, snapshot).length === 0) {
-        content = { ...content, url: snapshot.url, author: snapshot.author, headRepository: snapshot.headRepository };
+        content = {
+          ...content,
+          ...(snapshot.pullId === undefined ? {} : { pullId: snapshot.pullId }),
+          url: snapshot.url,
+          author: snapshot.author,
+          headRepository: snapshot.headRepository,
+        };
       }
       // Validators are kept only where `content` still holds the slice their response produced.
       const next = { ...content, ...coherentRequestKnowledge(content, [snapshot, current]) };
