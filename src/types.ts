@@ -184,6 +184,8 @@ export interface PullRequestThread {
 export interface PullRequestSnapshot {
   repository: string;
   number: number;
+  /** GitHub's immutable pull request ID. Absent on snapshots stored before it was recorded. */
+  pullId?: number;
   url: string;
   title: string;
   body: string;

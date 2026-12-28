@@ -40,6 +40,9 @@ export function createGithubUsage(): GithubUsage {
   return { restRequests: 0, notModified: 0, graphqlRequests: 0, coreRateLimitRemaining: null };
 }
 
+/** Registration waits for this read, so a stalled GitHub must not hold the MCP call. */
+const IDENTITY_READ_TIMEOUT_MS = 1_000;
+
 interface GithubAuth {
   token: string;
   usage?: GithubUsage;
@@ -133,9 +136,10 @@ async function githubObjectRead(
   auth: GithubAuth,
   path: string,
   validators: GithubValidators,
+  signal?: AbortSignal,
 ): Promise<Revalidated<GithubRecord>> {
   const etag = validators[apiUrl(path)];
-  const response = await githubResponse(auth, path, { headers: etag ? { "if-none-match": etag } : {} });
+  const response = await githubResponse(auth, path, { headers: etag ? { "if-none-match": etag } : {}, signal });
   const text = await response.text();
   const observedAt = new Date().toISOString();
   if (response.status === 304 && etag) return { status: "not_modified", observedAt };
@@ -906,6 +910,7 @@ export function threadsStale(snapshot: PullRequestSnapshot, now: number): boolea
 /** The snapshot fields the pull request response alone produces. */
 type PullFields = Pick<
   PullRequestSnapshot,
+  | "pullId"
   | "url"
   | "title"
   | "body"
@@ -927,6 +932,8 @@ export function pullFields(pull: GithubRecord, repository: string, number: numbe
   const head = pull.head && typeof pull.head === "object" ? pull.head as GithubRecord : {};
   const base = pull.base && typeof pull.base === "object" ? pull.base as GithubRecord : {};
   return {
+    // Omitted rather than undefined, so spreading a payload without it keeps the stored ID.
+    ...(typeof pull.id === "number" ? { pullId: pull.id } : {}),
     url: stringValue(pull, "html_url") ?? `https://github.com/${repository}/pull/${number}`,
     title: stringValue(pull, "title") ?? "",
     body: stringValue(pull, "body") ?? "",
@@ -947,6 +954,7 @@ export function pullFields(pull: GithubRecord, repository: string, number: numbe
 
 function storedPullFields(snapshot: PullRequestSnapshot): PullFields {
   return {
+    pullId: snapshot.pullId,
     url: snapshot.url,
     title: snapshot.title,
     body: snapshot.body,
@@ -994,6 +1002,34 @@ function snapshotRequestPaths(repository: string, number: number) {
     statuses: (sha: string) => `/repos/${repository}/commits/${sha}/statuses`,
     checkSuites: (sha: string) => `/repos/${repository}/commits/${sha}/check-suites`,
   };
+}
+
+/**
+ * Whether GitHub still serves the pull request a merged or closed `stored` snapshot describes.
+ * A deleted and recreated repository reuses its numbers for other pull requests. Snapshots
+ * stored before `pullId` identify a merge by `merged_at`, which never moves; a closed one
+ * without it cannot be told apart and is taken as the same.
+ */
+export async function isSamePullRequest(
+  token: string,
+  stored: PullRequestSnapshot,
+  usage?: GithubUsage,
+): Promise<boolean> {
+  const { repository, number } = stored;
+  const path = snapshotRequestPaths(repository, number).pull;
+  const read = await githubObjectRead(
+    { token, usage },
+    path,
+    stored.githubValidators ?? {},
+    AbortSignal.timeout(IDENTITY_READ_TIMEOUT_MS),
+  );
+  if (read.status === "not_modified") return true;
+  if (numberValue(read.value, "number") !== number || !stringValue(read.value, "state")) {
+    throw new Error("GitHub answered a pull request read without a pull request");
+  }
+  const pull = pullFields(read.value, repository, number);
+  if (stored.pullId !== undefined && pull.pullId !== undefined) return pull.pullId === stored.pullId;
+  return !stored.merged || pull.merged && pull.mergedAt === stored.mergedAt;
 }
 
 type SliceOf = (snapshot: PullRequestSnapshot) => unknown;

@@ -23,6 +23,7 @@ import {
   GithubApiError,
   githubUser,
   installationCoverage,
+  isSamePullRequest,
   pullRequestSnapshot,
   refreshGithubToken,
   requestKnowledgeAdvanced,
@@ -1983,6 +1984,9 @@ export class WatchPrHub {
 
   private async watch(active: ActiveSession, repository: string, number: number): Promise<WatchRegistration> {
     const key = watchKey(repository, number);
+    // Before the session holds the watch: a cron tick must not settle the state this may drop,
+    // and `updateSession` rejects the call when the read revoked the session.
+    await this.discardReplacedPullRequest(active, key);
     const wasWatched = await this.updateSession(active, (watches, subscriptions) => {
       const existed = watches.has(key);
       watches.add(key);
@@ -2014,6 +2018,40 @@ export class WatchPrHub {
       snapshot: state.snapshot,
       refreshScheduled,
     };
+  }
+
+  /**
+   * Watch state outlives `unwatch`, and a merged or closed watch is not refreshed on its own, so
+   * a recreated repository would answer with its predecessor's pull request. Registration asks
+   * GitHub, and drops the stored state when the number names another pull request. A failed
+   * read proves nothing and keeps it.
+   */
+  private async discardReplacedPullRequest(active: ActiveSession, key: string): Promise<void> {
+    const { githubAccessToken, user } = active.record;
+    const { snapshot } = await this.watchStateMetadata(user.id, key);
+    if (!snapshot || terminalState(snapshot) === "watching") return;
+    try {
+      if (await isSamePullRequest(githubAccessToken, snapshot, this.refreshTotals.githubUsage)) return;
+    } catch (error) {
+      this.refreshTotals.failed += 1;
+      logSnapshotFailure("watch", error);
+      if (isGithubAuthorizationError(error)) await this.invalidateSession(active.token, githubAccessToken);
+      return;
+    }
+    const parsed = parseWatchKey(key);
+    const storageKey = watchStorageKey(user.id, parsed.repository, parsed.number);
+    await this.state.storage.transaction(async (storage) => {
+      // Another registration may already have replaced the state this read disproved.
+      const current = await readWatchStateMetadata(storage, storageKey);
+      if (current.snapshot?.fetchedAt !== snapshot.fetchedAt) return;
+      await storage.delete(storageKey);
+      // Paged, because `list` loads values and an event window can hold large payloads.
+      while (true) {
+        const page = await storage.list({ prefix: `${storageKey}:`, limit: MAX_STORAGE_BATCH_KEYS });
+        if (page.size === 0) return;
+        await storage.delete([...page.keys()]);
+      }
+    });
   }
 
   private async unwatch(active: ActiveSession, repository: string, number: number): Promise<boolean> {
@@ -2881,7 +2919,13 @@ export class WatchPrHub {
       // as long as nothing it would announce differs, or the pull validator would describe a
       // response the stored snapshot never took and the same 200 would be paid every poll.
       if (snapshotChanges(current, snapshot).length === 0) {
-        content = { ...content, url: snapshot.url, author: snapshot.author, headRepository: snapshot.headRepository };
+        content = {
+          ...content,
+          ...(snapshot.pullId === undefined ? {} : { pullId: snapshot.pullId }),
+          url: snapshot.url,
+          author: snapshot.author,
+          headRepository: snapshot.headRepository,
+        };
       }
       // Validators are kept only where `content` still holds the slice their response produced.
       const next = { ...content, ...coherentRequestKnowledge(content, [snapshot, current]) };
