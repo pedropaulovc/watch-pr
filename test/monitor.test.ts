@@ -1947,7 +1947,7 @@ describe("native monitor feed", () => {
         event("event-merged", merged, { action: "closed", changes: ["lifecycle"] }),
         { snapshot: merged },
       );
-      const mergedFetch = vi.fn(async () => Response.json({ state: "closed", merged: true, merged_at: merged.mergedAt }));
+      const mergedFetch = vi.fn(async () => Response.json({ number, state: "closed", merged: true, merged_at: merged.mergedAt }));
       vi.stubGlobal("fetch", mergedFetch);
       const mergedRegistration = await internals.watch(active, repository, number);
       expect(mergedRegistration.refreshScheduled).toBe(false);
@@ -1971,10 +1971,19 @@ describe("native monitor feed", () => {
     const neighborKey = `${watchStorageKey(userId, repository, number)}0`;
     await storage.put(neighborKey, "pull request 70");
     const active = internals.newActiveSession(sessionToken, record, "stateful");
-    vi.stubGlobal("fetch", openPullRequestFetch());
+    const polledKey = watchPolledKey(watchStorageKey(userId, repository, number));
+    await storage.put(polledKey, "2099-01-01T00:00:00.000Z");
+    const openFetch = openPullRequestFetch();
+    let watchedDuringCheck: string[] | undefined;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      watchedDuringCheck ??= (await storage.get<SessionRecord>(sessionStorageKey(sessionToken)) as SessionRecord).watches;
+      return openFetch(input);
+    }));
     try {
       const registration = await internals.watch(active, repository, number);
       expect(registration).toMatchObject({ snapshot: null, refreshScheduled: true });
+      expect(watchedDuringCheck).toEqual([]);
+      expect(await storage.get(polledKey)).not.toBe("2099-01-01T00:00:00.000Z");
       await Promise.all(pending.splice(0));
     } finally {
       vi.unstubAllGlobals();
@@ -1987,21 +1996,52 @@ describe("native monitor feed", () => {
     expect(await storage.get(neighborKey)).toBe("pull request 70");
   });
 
-  it("keeps a merged watch when GitHub cannot confirm it", async () => {
+  const mergedAt = "2026-09-10T12:04:00.000Z";
+  const pullUrl = `https://api.github.com/repos/${repository}/pulls/${number}`;
+  const terminal = { state: "closed", merged: true, mergedAt };
+  it.each([
+    ["a merged watch GitHub cannot find", terminal, () => new Response("not found", { status: 404 }), "kept"],
+    ["a merged watch GitHub answers with an empty body", terminal, () => new Response(""), "kept"],
+    ["a merged watch whose read times out", terminal, () => { throw new DOMException("timed out", "TimeoutError"); }, "kept"],
+    ["a merged watch GitHub revalidates", { ...terminal, githubValidators: { [pullUrl]: '"etag"' } }, (init?: RequestInit) =>
+      new Response(null, { status: new Headers(init?.headers).get("if-none-match") === '"etag"' ? 304 : 500 }), "kept"],
+    ["a merged watch replaced by another merged pull request", terminal, () =>
+      Response.json({ number, state: "closed", merged: true, merged_at: "2026-10-01T00:00:00Z" }), "dropped"],
+    ["a closed watch replaced by another closed pull request", { state: "closed", pullId: 1 }, () =>
+      Response.json({ id: 2, number, state: "closed", merged: false, merged_at: null }), "dropped"],
+    ["a closed watch that still names the same pull request", { state: "closed", pullId: 1 }, () =>
+      Response.json({ id: 1, number, state: "closed", merged: false, merged_at: null }), "kept"],
+  ] as [string, Partial<PullRequestSnapshot>, (init?: RequestInit) => Response, "kept" | "dropped"][])("registers %s", async (_name, stored, answer, outcome) => {
     const { hub, storage, pending } = hubFixture();
-    const merged = snapshot({ state: "closed", merged: true, mergedAt: "2026-09-10T12:04:00.000Z" });
+    const record = sessionRecord();
+    const before = snapshot(stored);
+    await storeMonitor(storage, { snapshot: before, events: [event("event-terminal", before)] }, record);
+    const internals = hub as unknown as HubInternals;
+    const active = internals.newActiveSession(sessionToken, record, "stateful");
+    vi.stubGlobal("fetch", vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => answer(init)));
+    try {
+      const registration = await internals.watch(active, repository, number);
+      expect(registration.snapshot === null ? "dropped" : "kept").toBe(outcome);
+      await Promise.allSettled(pending.splice(0));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("rejects registration when the merge check finds the GitHub token revoked", async () => {
+    const { hub, storage } = hubFixture();
+    const merged = snapshot(terminal);
     const record = sessionRecord();
     await storeMonitor(storage, { snapshot: merged, events: [event("event-merged", merged)] }, record);
     const internals = hub as unknown as HubInternals;
     const active = internals.newActiveSession(sessionToken, record, "stateful");
-    vi.stubGlobal("fetch", vi.fn(async () => new Response("not found", { status: 404 })));
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("bad credentials", { status: 401 })));
     try {
-      const registration = await internals.watch(active, repository, number);
-      expect(registration).toMatchObject({ refreshScheduled: false, snapshot: { merged: true } });
-      expect(pending).toHaveLength(0);
+      await expect(internals.watch(active, repository, number)).rejects.toThrow("expired or was revoked");
     } finally {
       vi.unstubAllGlobals();
     }
+    expect((await storage.list({ prefix: "monitor" })).size).toBe(0);
   });
 
   it("revokes the capability and closes its feed when the session unwatches", async () => {

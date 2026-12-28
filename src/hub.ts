@@ -23,7 +23,7 @@ import {
   GithubApiError,
   githubUser,
   installationCoverage,
-  isSameMergedPullRequest,
+  isSamePullRequest,
   pullRequestSnapshot,
   refreshGithubToken,
   requestKnowledgeAdvanced,
@@ -126,6 +126,8 @@ interface ActiveMonitorFeed {
 const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60;
 const OAUTH_TTL_SECONDS = 10 * 60;
 const MAX_EVENTS = 100;
+/** Rows per list-and-delete page; a storage delete accepts at most 128 keys. */
+const DELETE_PAGE_ROWS = 128;
 const MAX_CLOSED_MCP_SESSIONS = 64;
 const MONITOR_HEARTBEAT_MS = 15_000;
 const MONITOR_TTL_MS = 12 * 60 * 60 * 1000;
@@ -1984,13 +1986,15 @@ export class WatchPrHub {
 
   private async watch(active: ActiveSession, repository: string, number: number): Promise<WatchRegistration> {
     const key = watchKey(repository, number);
+    // Before the session holds the watch: a cron tick must not settle the state this may drop,
+    // and `updateSession` rejects the call when the read revoked the session.
+    await this.discardReplacedPullRequest(active, key);
     const wasWatched = await this.updateSession(active, (watches, subscriptions) => {
       const existed = watches.has(key);
       watches.add(key);
       subscriptions.add(key);
       return existed;
     });
-    await this.discardReplacedPullRequest(active, key);
     const state = await this.watchStateMetadata(active.record.user.id, key);
     const currentState = terminalState(state.snapshot);
     const refreshScheduled = currentState !== "merged";
@@ -2019,18 +2023,19 @@ export class WatchPrHub {
   }
 
   /**
-   * Watch state outlives `unwatch`, and nothing refreshes a merged watch, so a recreated
-   * repository would answer with its predecessor's merged pull request forever. Registration
-   * asks GitHub, and drops the stored state when the number names another pull request. A
-   * failed read proves nothing and keeps it.
+   * Watch state outlives `unwatch`, and a merged or closed watch is not refreshed on its own, so
+   * a recreated repository would answer with its predecessor's pull request. Registration asks
+   * GitHub, and drops the stored state when the number names another pull request. A failed
+   * read proves nothing and keeps it.
    */
   private async discardReplacedPullRequest(active: ActiveSession, key: string): Promise<void> {
     const { githubAccessToken, user } = active.record;
     const { snapshot } = await this.watchStateMetadata(user.id, key);
-    if (!snapshot || terminalState(snapshot) !== "merged") return;
+    if (!snapshot || terminalState(snapshot) === "watching") return;
     try {
-      if (await isSameMergedPullRequest(githubAccessToken, snapshot, this.refreshTotals.githubUsage)) return;
+      if (await isSamePullRequest(githubAccessToken, snapshot, this.refreshTotals.githubUsage)) return;
     } catch (error) {
+      this.refreshTotals.failed += 1;
       logSnapshotFailure("watch", error);
       if (isGithubAuthorizationError(error)) await this.invalidateSession(active.token, githubAccessToken);
       return;
@@ -2038,11 +2043,16 @@ export class WatchPrHub {
     const parsed = parseWatchKey(key);
     const storageKey = watchStorageKey(user.id, parsed.repository, parsed.number);
     await this.state.storage.transaction(async (storage) => {
-      // A concurrent registration may already have replaced the state this read disproved.
+      // Another registration may already have replaced the state this read disproved.
       const current = await readWatchStateMetadata(storage, storageKey);
-      if (terminalState(current.snapshot) !== "merged" || current.snapshot?.mergedAt !== snapshot.mergedAt) return;
-      const records = await storage.list({ prefix: `${storageKey}:` });
-      await deleteStorageKeys(storage, [storageKey, ...records.keys()]);
+      if (current.snapshot?.fetchedAt !== snapshot.fetchedAt) return;
+      await storage.delete(storageKey);
+      // Paged, because `list` loads values and an event window can hold large payloads.
+      while (true) {
+        const page = await storage.list({ prefix: `${storageKey}:`, limit: DELETE_PAGE_ROWS });
+        if (page.size === 0) return;
+        await storage.delete([...page.keys()]);
+      }
     });
   }
 
