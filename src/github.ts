@@ -996,6 +996,24 @@ function snapshotRequestPaths(repository: string, number: number) {
   };
 }
 
+/**
+ * Whether GitHub still serves the pull request a merged `stored` snapshot describes. A merge is
+ * permanent and `merged_at` never moves, so a different answer means the repository was deleted
+ * and recreated, and its numbers now name other pull requests.
+ */
+export async function isSameMergedPullRequest(
+  token: string,
+  stored: PullRequestSnapshot,
+  usage?: GithubUsage,
+): Promise<boolean> {
+  const { repository, number } = stored;
+  const path = snapshotRequestPaths(repository, number).pull;
+  const read = await githubObjectRead({ token, usage }, path, stored.githubValidators ?? {});
+  if (read.status === "not_modified") return true;
+  const pull = pullFields(read.value, repository, number);
+  return pull.merged && pull.mergedAt === stored.mergedAt;
+}
+
 type SliceOf = (snapshot: PullRequestSnapshot) => unknown;
 
 /**

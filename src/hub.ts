@@ -23,6 +23,7 @@ import {
   GithubApiError,
   githubUser,
   installationCoverage,
+  isSameMergedPullRequest,
   pullRequestSnapshot,
   refreshGithubToken,
   requestKnowledgeAdvanced,
@@ -1989,6 +1990,7 @@ export class WatchPrHub {
       subscriptions.add(key);
       return existed;
     });
+    await this.discardReplacedPullRequest(active, key);
     const state = await this.watchStateMetadata(active.record.user.id, key);
     const currentState = terminalState(state.snapshot);
     const refreshScheduled = currentState !== "merged";
@@ -2014,6 +2016,34 @@ export class WatchPrHub {
       snapshot: state.snapshot,
       refreshScheduled,
     };
+  }
+
+  /**
+   * Watch state outlives `unwatch`, and nothing refreshes a merged watch, so a recreated
+   * repository would answer with its predecessor's merged pull request forever. Registration
+   * asks GitHub, and drops the stored state when the number names another pull request. A
+   * failed read proves nothing and keeps it.
+   */
+  private async discardReplacedPullRequest(active: ActiveSession, key: string): Promise<void> {
+    const { githubAccessToken, user } = active.record;
+    const { snapshot } = await this.watchStateMetadata(user.id, key);
+    if (!snapshot || terminalState(snapshot) !== "merged") return;
+    try {
+      if (await isSameMergedPullRequest(githubAccessToken, snapshot, this.refreshTotals.githubUsage)) return;
+    } catch (error) {
+      logSnapshotFailure("watch", error);
+      if (isGithubAuthorizationError(error)) await this.invalidateSession(active.token, githubAccessToken);
+      return;
+    }
+    const parsed = parseWatchKey(key);
+    const storageKey = watchStorageKey(user.id, parsed.repository, parsed.number);
+    await this.state.storage.transaction(async (storage) => {
+      // A concurrent registration may already have replaced the state this read disproved.
+      const current = await readWatchStateMetadata(storage, storageKey);
+      if (terminalState(current.snapshot) !== "merged" || current.snapshot?.mergedAt !== snapshot.mergedAt) return;
+      const records = await storage.list({ prefix: `${storageKey}:` });
+      await deleteStorageKeys(storage, [storageKey, ...records.keys()]);
+    });
   }
 
   private async unwatch(active: ActiveSession, repository: string, number: number): Promise<boolean> {

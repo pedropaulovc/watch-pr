@@ -394,6 +394,7 @@ type HubInternals = {
   }>;
   watch(active: TestActiveSession, repository: string, number: number): Promise<{
     refreshScheduled: boolean;
+    snapshot: PullRequestSnapshot | null;
   }>;
   unwatch(active: TestActiveSession, repository: string, number: number): Promise<boolean>;
   listWatches(active: TestActiveSession): Promise<{ key: string }[]>;
@@ -1911,7 +1912,7 @@ describe("native monitor feed", () => {
     });
   });
 
-  it("refreshes an explicitly watched closed PR but never refreshes a merged PR", async () => {
+  it("refreshes an explicitly watched closed PR but only confirms a merged PR", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-09-10T12:05:00.000Z"));
     const { hub, storage, pending } = hubFixture();
@@ -1946,14 +1947,60 @@ describe("native monitor feed", () => {
         event("event-merged", merged, { action: "closed", changes: ["lifecycle"] }),
         { snapshot: merged },
       );
-      fetchMock.mockClear();
+      const mergedFetch = vi.fn(async () => Response.json({ state: "closed", merged: true, merged_at: merged.mergedAt }));
+      vi.stubGlobal("fetch", mergedFetch);
       const mergedRegistration = await internals.watch(active, repository, number);
       expect(mergedRegistration.refreshScheduled).toBe(false);
+      expect(mergedRegistration.snapshot).toMatchObject({ merged: true });
       expect(pending).toHaveLength(0);
-      expect(fetchMock).not.toHaveBeenCalled();
+      expect(mergedFetch).toHaveBeenCalledTimes(1);
     } finally {
       vi.unstubAllGlobals();
       vi.useRealTimers();
+    }
+  });
+
+  it("registers a recreated repository's pull request as new instead of returning its merged predecessor", async () => {
+    const { hub, storage, pending } = hubFixture();
+    const merged = snapshot({ state: "closed", merged: true, mergedAt: "2026-09-10T12:04:00.000Z", headSha: "old" });
+    const record = sessionRecord({ watches: [] });
+    await storeMonitor(storage, { snapshot: snapshot(), events: [event("event-open")] }, record);
+    const internals = hub as unknown as HubInternals;
+    await internals.publishEvent(userId, watch, event("event-merged", merged, { action: "closed", changes: ["lifecycle"] }), { snapshot: merged });
+    await storage.put(POLL_SCHEDULE_KEY, { [pollScheduleId(userId, watch)]: { state: "stopped" } } satisfies PollSchedule);
+    const neighborKey = `${watchStorageKey(userId, repository, number)}0`;
+    await storage.put(neighborKey, "pull request 70");
+    const active = internals.newActiveSession(sessionToken, record, "stateful");
+    vi.stubGlobal("fetch", openPullRequestFetch());
+    try {
+      const registration = await internals.watch(active, repository, number);
+      expect(registration).toMatchObject({ snapshot: null, refreshScheduled: true });
+      await Promise.all(pending.splice(0));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    const stored = await readStoredWatchState(storage as unknown as DurableObjectStorage, watchStorageKey(userId, repository, number));
+    expect(stored.snapshot).toMatchObject({ state: "open", merged: false, headSha: "reopened" });
+    expect(stored.events.map((entry) => entry.githubEvent)).toEqual(["snapshot"]);
+    expect(await storage.get(POLL_SCHEDULE_KEY)).toMatchObject({ [pollScheduleId(userId, watch)]: { state: "active" } });
+    expect(await storage.get(neighborKey)).toBe("pull request 70");
+  });
+
+  it("keeps a merged watch when GitHub cannot confirm it", async () => {
+    const { hub, storage, pending } = hubFixture();
+    const merged = snapshot({ state: "closed", merged: true, mergedAt: "2026-09-10T12:04:00.000Z" });
+    const record = sessionRecord();
+    await storeMonitor(storage, { snapshot: merged, events: [event("event-merged", merged)] }, record);
+    const internals = hub as unknown as HubInternals;
+    const active = internals.newActiveSession(sessionToken, record, "stateful");
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("not found", { status: 404 })));
+    try {
+      const registration = await internals.watch(active, repository, number);
+      expect(registration).toMatchObject({ refreshScheduled: false, snapshot: { merged: true } });
+      expect(pending).toHaveLength(0);
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 
